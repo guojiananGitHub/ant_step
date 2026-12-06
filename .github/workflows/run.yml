@@ -2,11 +2,18 @@ name: 刷步数
 
 on:
   schedule:
-    # UTC: 北京时间每天 08:17、14:17、20:17，避开整点高峰；GitHub 可能延迟。
-    - cron: '17 0,6,12 * * *'
+    # UTC；北京时间每天 08:00、14:00、20:00 起的一个小时。
+    # 每个时段多次尝试触发，实际业务只领取一次。
+    - cron: '7,19,31,43,53 0 * * *'
+    - cron: '7,19,31,43,53 6 * * *'
+    - cron: '7,19,31,43,53 12 * * *'
   workflow_dispatch:
 
-# 手动运行和定时运行串行执行，避免同时写回 token。
+permissions:
+  actions: read
+  contents: read
+
+# 保留与手动运行的串行锁；领取标记与业务执行均在锁内。
 concurrency:
   group: ant-step-token-writer
   cancel-in-progress: false
@@ -16,36 +23,97 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - name: 核对北京时间和本时段领取标记
+        id: slot
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          case "$SCHEDULE" in
+            '7,19,31,43,53 0 * * *') expected=08 ;;
+            '7,19,31,43,53 6 * * *') expected=14 ;;
+            '7,19,31,43,53 12 * * *') expected=20 ;;
+            *) echo "::error::未知排程"; exit 1 ;;
+          esac
+
+          local_now="$(TZ=Asia/Shanghai date '+%F %H %M')"
+          read -r day hour minute <<< "$local_now"
+          echo "schedule=$SCHEDULE target=$expected actual=$local_now Asia/Shanghai"
+          if [[ "$hour" != "$expected" ]] || (( 10#$minute >= 55 )); then
+            echo "已越过本时段的启动截止时间，跳过"
+            exit 0
+          fi
+
+          key="ant-step-slot-$day-$hour"
+          count="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+            -f "name=$key" --jq '.total_count | numbers')"
+          [[ "$count" =~ ^[0-9]+$ ]] || { echo "::error::无法核对领取标记"; exit 1; }
+          if (( count > 0 )); then
+            echo "本时段已领取：$key"
+            exit 0
+          fi
+
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+          echo "hour=$hour" >> "$GITHUB_OUTPUT"
+
       - name: Checkout codes
+        if: github.event_name == 'workflow_dispatch' || steps.slot.outputs.key != ''
         uses: actions/checkout@v5
         with:
           token: ${{ secrets.PAT }} #此处PAT需要申请，教程详见：README
           # 等待并发锁后读取最新 token，避免使用排队前的旧提交。
           ref: master
           fetch-depth: 0
-      - name: 记录触发时间
-        env:
-          TRIGGER_EVENT: ${{ github.event_name }}
-          TRIGGER_SCHEDULE: ${{ github.event.schedule }}
-        run: |
-          echo "event=$TRIGGER_EVENT schedule=$TRIGGER_SCHEDULE"
-          TZ=UTC date '+UTC: %Y-%m-%d %H:%M:%S'
-          TZ=Asia/Shanghai date '+北京时间: %Y-%m-%d %H:%M:%S'
 
       - name: 初始化Python
+        if: github.event_name == 'workflow_dispatch' || steps.slot.outputs.key != ''
         uses: actions/setup-python@v6
         with:
           python-version: "3.10"
-          
-      - name: 开始
+
+      - name: 安装依赖
+        if: github.event_name == 'workflow_dispatch' || steps.slot.outputs.key != ''
+        run: python3 -m pip install --retries 5 --timeout 60 -r requirements.txt
+
+      - name: 生成本时段领取标记
+        id: claim
+        if: github.event_name == 'schedule' && steps.slot.outputs.key != ''
         env:
-            CONFIG: ${{ secrets.CONFIG }}
-            AES_KEY: ${{ secrets.AES_KEY }}
+          SLOT_DAY: ${{ steps.slot.outputs.day }}
+          SLOT_HOUR: ${{ steps.slot.outputs.hour }}
+          SLOT_KEY: ${{ steps.slot.outputs.key }}
         run: |
-          python3 -m pip install --retries 5 --timeout 60 -r requirements.txt
-          python3 main.py
+          local_now="$(TZ=Asia/Shanghai date '+%F %H %M')"
+          read -r day hour minute <<< "$local_now"
+          if [[ "$day" != "$SLOT_DAY" || "$hour" != "$SLOT_HOUR" ]] || (( 10#$minute >= 55 )); then
+            echo "依赖安装后已越过启动截止时间，跳过"
+            exit 0
+          fi
+          printf '%s\n' "$SLOT_KEY" > "$RUNNER_TEMP/ant-step-slot.txt"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: 保存本时段领取标记
+        id: marker
+        if: steps.claim.outputs.ready == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.slot.outputs.key }}
+          path: ${{ runner.temp }}/ant-step-slot.txt
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: 开始
+        id: execute
+        if: github.event_name == 'workflow_dispatch' || steps.marker.outputs.artifact-id != ''
+        env:
+          CONFIG: ${{ secrets.CONFIG }}
+          AES_KEY: ${{ secrets.AES_KEY }}
+        run: python3 main.py
 
       - name: persist tokens
+        if: steps.execute.outcome == 'success'
         run: |
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
@@ -62,3 +130,16 @@ jobs:
           # 合并运行期间的其他提交；冲突时保留失败信号，不强制覆盖远端。
           git pull --rebase origin master
           git push origin HEAD:master
+
+      - name: 记录完成时间
+        if: steps.execute.outcome == 'success'
+        env:
+          SLOT_KEY: ${{ steps.slot.outputs.key }}
+          SLOT_DAY: ${{ steps.slot.outputs.day }}
+          SLOT_HOUR: ${{ steps.slot.outputs.hour }}
+        run: |
+          local_now="$(TZ=Asia/Shanghai date '+%F %H:%M:%S')"
+          printf '完成时间（北京时间）：%s；时段：%s\n' "$local_now" "${SLOT_KEY:-manual}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$SLOT_KEY" && "$local_now" != "$SLOT_DAY $SLOT_HOUR:"* ]]; then
+            echo "::warning::任务完成时间已超出原定时段"
+          fi
