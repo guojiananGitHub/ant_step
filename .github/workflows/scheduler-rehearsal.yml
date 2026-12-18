@@ -1,0 +1,69 @@
+name: ant_step isolated scheduler rehearsal
+on:
+  push:
+    branches: [ant-step-scheduler-probe]
+    paths: [.github/workflows/scheduler-rehearsal.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ant-step-rehearsal-only
+  cancel-in-progress: false
+jobs:
+  rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      KEY: ant-step-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Synthetic slot and completion checks
+        shell: bash
+        run: |
+          epoch() { date -u -d "$1" +%s; }
+          gate() {
+            local start now
+            start=$(epoch "$1"); now=$(epoch "$2")
+            if (( now < start || now >= start + 3300 )); then echo reject
+            else TZ=Asia/Shanghai date -d "@$start" +%F-%H; fi
+          }
+          finish() {
+            local start end
+            start=$(epoch "$1"); end=$(epoch "$2")
+            if [[ "$3" != success || "$4" != success || "$5" != all ]]; then
+              echo incomplete_no_retry
+            elif (( end >= start + 3600 )); then echo late
+            else echo completed; fi
+          }
+          slot=2026-12-18T00:00:00Z
+          [[ $(gate "$slot" 2026-12-18T00:07:00Z) == 2026-12-18-08 ]]
+          [[ $(gate "$slot" 2026-12-18T00:55:00Z) == reject ]]
+          [[ $(gate "$slot" 2026-12-19T00:07:00Z) == reject ]]
+          [[ $(gate 2026-12-19T00:00:00Z 2026-12-19T00:07:00Z) == 2026-12-19-08 ]]
+          [[ $(finish "$slot" 2026-12-18T00:59:59Z success success all) == completed ]]
+          [[ $(finish "$slot" 2026-12-18T01:00:00Z success success all) == late ]]
+          [[ $(finish "$slot" 2026-12-18T00:10:00Z success success partial) == incomplete_no_retry ]]
+          [[ $(finish "$slot" 2026-12-18T00:10:00Z success failure all) == incomplete_no_retry ]]
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/rehearsal-marker.txt"
+      - name: Save test-only claim
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.KEY }}
+          path: ${{ runner.temp }}/rehearsal-marker.txt
+          retention-days: 1
+          if-no-files-found: error
+      - name: Verify a repeated claim finds the existing marker
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          for i in {1..10}; do
+            count=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+              -f "name=$KEY" --jq '.total_count')
+            if [[ "$count" == 1 ]]; then
+              echo "PASS: duplicate claim blocked; synthetic checks passed" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            [[ "$count" == 0 ]]
+            sleep 3
+          done
+          echo "::error::Test claim not visible"
+          exit 1
