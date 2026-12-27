@@ -254,6 +254,11 @@ def execute():
         summary = f"\n执行账号总数{total}，成功：{success_count}，失败：{total - success_count}"
         print(summary)
         push_util.push_results(push_results, summary, push_config)
+        result_path = os.environ.get('ANT_STEP_RESULT_FILE')
+        if result_path:
+            with open(result_path, 'w', encoding='utf-8') as result_file:
+                json.dump({'total': total, 'successful': success_count,
+                           'encrypted_tokens_written': encrypt_support}, result_file)
     else:
         print(f"账号数长度[{len(user_list)}]和密码数长度[{len(passwd_list)}]不匹配，跳过执行")
         exit(1)

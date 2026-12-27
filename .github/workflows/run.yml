@@ -1,14 +1,20 @@
 name: 刷步数
 
 on:
-  schedule:
-    # UTC；北京时间每天 08:00、12:00、16:00、20:00 起的一个小时。
-    # 每个时段多次尝试触发，实际业务只领取一次。
-    - cron: '7,19,31,43,53 0 * * *'
-    - cron: '7,19,31,43,53 4 * * *'
-    - cron: '7,19,31,43,53 8 * * *'
-    - cron: '7,19,31,43,53 12 * * *'
   workflow_dispatch:
+    inputs:
+      slot_start_utc:
+        description: '独立排程用，UTC 整点（YYYY-MM-DDTHH:00:00Z）；普通手动执行留空'
+        required: false
+        type: string
+      scheduler_source:
+        description: '独立排程来源；普通手动执行留空'
+        required: false
+        type: string
+      delivery_id:
+        description: '独立排程交付编号；普通手动执行留空'
+        required: false
+        type: string
 
 permissions:
   actions: read
@@ -18,50 +24,69 @@ permissions:
 concurrency:
   group: ant-step-token-writer
   cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      SLOT_START_UTC: ${{ inputs.slot_start_utc }}
+      SCHEDULER_SOURCE: ${{ inputs.scheduler_source }}
+      DELIVERY_ID: ${{ inputs.delivery_id }}
     steps:
-      - name: 核对北京时间和本时段领取标记
-        id: slot
-        if: github.event_name == 'schedule'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SCHEDULE: ${{ github.event.schedule }}
+      - name: 判定执行类型
+        id: route
         run: |
-          case "$SCHEDULE" in
-            '7,19,31,43,53 0 * * *') expected=08 ;;
-            '7,19,31,43,53 4 * * *') expected=12 ;;
-            '7,19,31,43,53 8 * * *') expected=16 ;;
-            '7,19,31,43,53 12 * * *') expected=20 ;;
-            *) echo "::error::未知排程"; exit 1 ;;
-          esac
-
-          local_now="$(TZ=Asia/Shanghai date '+%F %H %M')"
-          read -r day hour minute <<< "$local_now"
-          echo "schedule=$SCHEDULE target=$expected actual=$local_now Asia/Shanghai"
-          if [[ "$hour" != "$expected" ]] || (( 10#$minute >= 55 )); then
-            echo "已越过本时段的启动截止时间，跳过"
+          set -euo pipefail
+          if [[ -z "$SLOT_START_UTC" && -z "$SCHEDULER_SOURCE" && -z "$DELIVERY_ID" ]]; then
+            echo "mode=manual" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          printf 'route=scheduler run=%s attempt=%s delivery=%s slot=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$DELIVERY_ID" "$SLOT_START_UTC" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$SCHEDULER_SOURCE" != cloudflare || ! "$DELIVERY_ID" =~ ^[0-9]{13}$ || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo invalid_scheduler_route >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "mode=scheduler" >> "$GITHUB_OUTPUT"
 
-          key="ant-step-slot-$day-$hour"
+      - name: 核对北京时间和本时段领取标记
+        id: slot
+        if: steps.route.outputs.mode == 'scheduler'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/master || ! "$SLOT_START_UTC" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T(00|04|08|12):00:00Z$ ]]; then
+            echo "invalid_slot" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          start="$(date -u -d "$SLOT_START_UTC" +%s)"
+          [[ "$(date -u -d "@$start" +%FT%TZ)" == "$SLOT_START_UTC" ]]
+          delivery_seconds=$((10#$DELIVERY_ID / 1000))
+          if (( delivery_seconds < start + 420 || delivery_seconds >= start + 480 )); then
+            echo invalid_delivery_slot >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          now="$(date +%s)"
+          if (( now < start || now >= start + 3300 )); then
+            echo "outside_start_window: $SLOT_START_UTC" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          key="ant-step-slot-$(TZ=Asia/Shanghai date -d "@$start" +%F-%H)"
+          echo "start=$start" >> "$GITHUB_OUTPUT"
           count="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
             -f "name=$key" --jq '.total_count | numbers')"
           [[ "$count" =~ ^[0-9]+$ ]] || { echo "::error::无法核对领取标记"; exit 1; }
           if (( count > 0 )); then
-            echo "本时段已领取：$key"
+            echo "duplicate_claim: $key（不是完成证明）" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
           echo "key=$key" >> "$GITHUB_OUTPUT"
-          echo "day=$day" >> "$GITHUB_OUTPUT"
-          echo "hour=$hour" >> "$GITHUB_OUTPUT"
 
       - name: Checkout codes
-        if: github.event_name == 'workflow_dispatch' || steps.slot.outputs.key != ''
+        if: steps.route.outputs.mode == 'manual' || steps.slot.outputs.key != ''
         uses: actions/checkout@v5
         with:
           token: ${{ secrets.PAT }} #此处PAT需要申请，教程详见：README
@@ -70,28 +95,26 @@ jobs:
           fetch-depth: 0
 
       - name: 初始化Python
-        if: github.event_name == 'workflow_dispatch' || steps.slot.outputs.key != ''
+        if: steps.route.outputs.mode == 'manual' || steps.slot.outputs.key != ''
         uses: actions/setup-python@v6
         with:
           python-version: "3.10"
 
       - name: 安装依赖
-        if: github.event_name == 'workflow_dispatch' || steps.slot.outputs.key != ''
+        if: steps.route.outputs.mode == 'manual' || steps.slot.outputs.key != ''
         run: python3 -m pip install --retries 5 --timeout 60 -r requirements.txt
 
       - name: 生成本时段领取标记
         id: claim
-        if: github.event_name == 'schedule' && steps.slot.outputs.key != ''
+        if: steps.route.outputs.mode == 'scheduler' && steps.slot.outputs.key != ''
         env:
-          SLOT_DAY: ${{ steps.slot.outputs.day }}
-          SLOT_HOUR: ${{ steps.slot.outputs.hour }}
+          START: ${{ steps.slot.outputs.start }}
           SLOT_KEY: ${{ steps.slot.outputs.key }}
         run: |
-          local_now="$(TZ=Asia/Shanghai date '+%F %H %M')"
-          read -r day hour minute <<< "$local_now"
-          if [[ "$day" != "$SLOT_DAY" || "$hour" != "$SLOT_HOUR" ]] || (( 10#$minute >= 55 )); then
-            echo "依赖安装后已越过启动截止时间，跳过"
-            exit 0
+          now="$(date +%s)"
+          if (( now < START || now >= START + 3300 )); then
+            echo "expired_before_claim" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
           printf '%s\n' "$SLOT_KEY" > "$RUNNER_TEMP/ant-step-slot.txt"
           echo "ready=true" >> "$GITHUB_OUTPUT"
@@ -108,40 +131,93 @@ jobs:
 
       - name: 开始
         id: execute
-        if: github.event_name == 'workflow_dispatch' || steps.marker.outputs.artifact-id != ''
+        if: steps.route.outputs.mode == 'manual' || steps.marker.outputs.artifact-id != ''
         env:
           CONFIG: ${{ secrets.CONFIG }}
           AES_KEY: ${{ secrets.AES_KEY }}
-        run: python3 main.py
+          START: ${{ steps.slot.outputs.start }}
+          MODE: ${{ steps.route.outputs.mode }}
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == scheduler ]]; then
+            now="$(date +%s)"
+            if (( now < START || now >= START + 3300 )); then
+              echo "expired_after_claim_no_business" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            export ANT_STEP_RESULT_FILE="$RUNNER_TEMP/ant-step-result.json"
+            rm -f -- "$ANT_STEP_RESULT_FILE"
+          fi
+          printf 'main_start_utc=%s checkout=%s\n' "$(date -u +%FT%TZ)" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          python3 main.py
 
       - name: persist tokens
+        id: persist
         if: steps.execute.outcome == 'success'
+        env:
+          MODE: ${{ steps.route.outputs.mode }}
         run: |
+          set -euo pipefail
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
           if [ ! -f encrypted_tokens.data ]; then
             echo "没有 token 文件，跳过保存"
+            if [[ "$MODE" == scheduler ]]; then
+              echo persistence_missing >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
             exit 0
           fi
           git add -- encrypted_tokens.data
           if git diff --cached --quiet; then
             echo "token 没有变化，跳过提交"
-            exit 0
+            result=unchanged
+            if [[ "$MODE" == manual ]]; then exit 0; fi
+          else
+            git commit -m "persist tokens trigger by $GITHUB_EVENT_NAME"
+            # 合并运行期间的其他提交；冲突不强制覆盖远端。
+            git pull --rebase origin master
+            git push origin HEAD:master
+            result=changed
           fi
-          git commit -m "persist tokens trigger by ${{ github.event_name }}"
-          # 合并运行期间的其他提交；冲突时保留失败信号，不强制覆盖远端。
-          git pull --rebase origin master
-          git push origin HEAD:master
+          if [[ "$MODE" == scheduler ]]; then
+            # 确认远端 master 的加密文件与本次运行所保存的文件完全一致。
+            git fetch --no-tags origin master
+            local_blob="$(git rev-parse HEAD:encrypted_tokens.data)"
+            remote_blob="$(git rev-parse FETCH_HEAD:encrypted_tokens.data)"
+            [[ "$local_blob" == "$remote_blob" ]] || { echo persistence_mismatch >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+            confirmed="$(date +%s)"
+            echo "confirmed=$confirmed" >> "$GITHUB_OUTPUT"
+            echo "result=$result" >> "$GITHUB_OUTPUT"
+            printf 'persistence=%s confirmed_utc=%s remote_revision=%s\n' "$result" "$(date -u -d "@$confirmed" +%FT%TZ)" "$(git rev-parse FETCH_HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-      - name: 记录完成时间
-        if: steps.execute.outcome == 'success'
-        env:
-          SLOT_KEY: ${{ steps.slot.outputs.key }}
-          SLOT_DAY: ${{ steps.slot.outputs.day }}
-          SLOT_HOUR: ${{ steps.slot.outputs.hour }}
+      - name: 记录手动完成时间
+        if: steps.route.outputs.mode == 'manual' && steps.persist.outcome == 'success'
         run: |
-          local_now="$(TZ=Asia/Shanghai date '+%F %H:%M:%S')"
-          printf '完成时间（北京时间）：%s；时段：%s\n' "$local_now" "${SLOT_KEY:-manual}" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [[ -n "$SLOT_KEY" && "$local_now" != "$SLOT_DAY $SLOT_HOUR:"* ]]; then
-            echo "::warning::任务完成时间已超出原定时段"
+          printf '完成时间（北京时间）：%s；时段：manual\n' "$(TZ=Asia/Shanghai date '+%F %H:%M:%S')" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: 判定排程完成
+        if: always() && steps.route.outputs.mode == 'scheduler' && steps.marker.outputs.artifact-id != ''
+        env:
+          START: ${{ steps.slot.outputs.start }}
+          EXECUTE: ${{ steps.execute.outcome }}
+          PERSIST: ${{ steps.persist.outcome }}
+          CONFIRMED: ${{ steps.persist.outputs.confirmed }}
+          PERSIST_RESULT: ${{ steps.persist.outputs.result }}
+        run: |
+          emit() { printf '%s | %s\n' "$SLOT_START_UTC" "$1" >> "$GITHUB_STEP_SUMMARY"; }
+          if [[ "$EXECUTE" != success || "$PERSIST" != success || ! "$CONFIRMED" =~ ^[0-9]+$ || ! "$PERSIST_RESULT" =~ ^(changed|unchanged)$ ]]; then
+            emit incomplete_no_auto_retry
+            exit 1
           fi
+          if ! jq -e '(.total | type == "number") and (.total > 0) and (.successful == .total) and (.encrypted_tokens_written == true)' \
+            "$RUNNER_TEMP/ant-step-result.json" >/dev/null; then
+            emit partial_or_unverified_no_auto_retry
+            exit 1
+          fi
+          if (( CONFIRMED < START || CONFIRMED >= START + 3600 )); then
+            emit completed_late_no_auto_retry
+            exit 1
+          fi
+          emit completed_in_window
